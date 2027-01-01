@@ -100,6 +100,15 @@ app.get('/api/trades', (req, res) => {
   }
 });
 
+// GET /api/returns?ticker=NVDA&date=2026-03-02 — price change since a date
+app.get('/api/returns', async (req, res) => {
+  const { ticker, date } = req.query;
+  const result = await dataService.getReturn(String(ticker || '').toUpperCase(), String(date || ''));
+  // Daily closes change slowly. Misses keep the short default, so they're retried.
+  if (result.change !== null) res.setHeader('Vercel-CDN-Cache-Control', 'max-age=43200, stale-while-revalidate=86400');
+  res.json(result);
+});
+
 // GET /api/trades/download — download full dataset as JSON file
 app.get('/api/trades/download', (req, res) => {
   try {

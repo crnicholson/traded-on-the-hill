@@ -54,6 +54,24 @@ function saveJson(file, data) {
   fs.renameSync(`${file}.tmp`, file);
 }
 
+// House reports use fixed bands. When a range wraps onto a second line in the PDF
+// only its lower bound is parsed, so restore the band from that.
+const AMOUNT_BANDS = {
+  '$1,001': '$15,000', '$15,001': '$50,000', '$50,001': '$100,000', '$100,001': '$250,000',
+  '$250,001': '$500,000', '$500,001': '$1,000,000', '$1,000,001': '$5,000,000',
+  '$5,000,001': '$25,000,000', '$25,000,001': '$50,000,000',
+};
+
+function completeAmount(trade) {
+  const tx = trade.transaction;
+  const low = tx?.amount?.replace(/\s*-\s*$/, '').trim();
+  const high = AMOUNT_BANDS[low];
+  if (!high) return trade;
+  const amount = `${low} - ${high}`;
+  const { min, max } = parseAmountRange(amount);
+  return { ...trade, transaction: { ...tx, amount, amountMin: min, amountMax: max } };
+}
+
 // Parse "$1,001 - $15,000" or "Over $5,000,000" into { min, max }
 function parseAmountRange(str) {
   if (!str) return { min: null, max: null };
@@ -777,7 +795,9 @@ function loadCacheForRead() {
   try {
     const { mtimeMs } = fs.statSync(CACHE_FILE);
     if (mtimeMs !== readCache.mtimeMs) {
-      readCache = { mtimeMs, loadedAt: Date.now(), data: JSON.parse(fs.readFileSync(CACHE_FILE, 'utf-8')) };
+      const data = JSON.parse(fs.readFileSync(CACHE_FILE, 'utf-8'));
+      data.trades = (data.trades || []).map(completeAmount);
+      readCache = { mtimeMs, loadedAt: Date.now(), data };
     }
   } catch (err) {
     if (err.code === 'ENOENT') readCache = { mtimeMs: 0, loadedAt: 0, data: null };
@@ -818,6 +838,10 @@ function applyFilters(trades, query) {
 
   if (query.docId) {
     result = result.filter(t => t.filing?.docId === query.docId);
+  }
+
+  if (query.bioguideId) {
+    result = result.filter(t => t.person?.bioguideId === query.bioguideId);
   }
 
   if (query.state) {
@@ -925,4 +949,44 @@ function getTrades(query) {
   };
 }
 
-module.exports = { initialize, startFetch, startFullRefetch, getStatus, getTrades };
+// ─── Price change since a trade ─────────────────────────────────────────────
+
+const PRICE_TTL_MS = 12 * 3600000;
+const priceSeries = new Map(); // ticker -> { at, promise }
+
+function loadSeries(ticker) {
+  const cached = priceSeries.get(ticker);
+  if (cached && Date.now() - cached.at < PRICE_TTL_MS) return cached.promise;
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker.replace('.', '-'))}?interval=1d&range=5y`;
+  const promise = axios.get(url, { timeout: 10000, headers: { 'User-Agent': 'Mozilla/5.0' } })
+    .then(({ data }) => {
+      const chart = data?.chart?.result?.[0];
+      const closes = chart?.indicators?.quote?.[0]?.close || [];
+      return (chart?.timestamp || [])
+        .map((time, i) => ({ date: new Date(time * 1000).toISOString().slice(0, 10), close: closes[i] }))
+        .filter(day => day.close > 0);
+    })
+    .catch(() => {
+      priceSeries.delete(ticker); // try again next time
+      return [];
+    });
+  priceSeries.set(ticker, { at: Date.now(), promise });
+  return promise;
+}
+
+// Change in the stock's price from the trade date to the latest close. Both come
+// from one split-adjusted series. Only tickers that appear as stock trades.
+async function getReturn(ticker, date) {
+  const none = { change: null, asOf: null };
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return none;
+  const known = loadCacheForRead()?.trades.some(t => t.asset?.type === 'ST' && t.asset.ticker === ticker);
+  if (!known) return none;
+  const series = await loadSeries(ticker);
+  const start = series.find(day => day.date >= date);
+  const end = series[series.length - 1];
+  // A gap of over a week means the series doesn't cover the trade date.
+  if (!start || Date.parse(start.date) - Date.parse(date) > 7 * 86400000) return none;
+  return { change: end.close / start.close - 1, asOf: end.date };
+}
+
+module.exports = { getReturn, initialize, startFetch, startFullRefetch, getStatus, getTrades };
