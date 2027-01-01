@@ -1,5 +1,5 @@
 {
-  "name": "capitol-api",
+  "name": "traded-on-the-hill",
   "version": "1.0.0",
   "description": "US Congressional Financial Disclosure API",
   "main": "server.js",

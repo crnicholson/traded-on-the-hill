@@ -312,7 +312,7 @@ async function getStockPrice(ticker, dateStr) {
 
     const res = await axios.get(url, {
       timeout: 15000,
-      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; capitol-api/1.0)' },
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; traded-on-the-hill/1.0)' },
     });
 
     const result = res.data?.chart?.result?.[0];
@@ -483,7 +483,7 @@ async function runFullFetch({ refetch = false } = {}) {
 
   ASSET_TYPES = loadAssetTypes();
   console.log(`\n${'─'.repeat(60)}`);
-  console.log(`Capitol API — Starting data fetch`);
+  console.log(`Traded on the Hill — Starting data fetch`);
   console.log(`Years: ${YEARS_START}–${yearsEnd()} | Delay: ${FETCH_DELAY_MS}ms between PDFs`);
   console.log(`Asset types loaded: ${Object.keys(ASSET_TYPES).length} | Transaction types: ${Object.keys(TX_TYPES).length}`);
   console.log('─'.repeat(60));

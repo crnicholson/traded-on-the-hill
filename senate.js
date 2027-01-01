@@ -5,7 +5,7 @@
 const axios = require('axios');
 
 const BASE = 'https://efdsearch.senate.gov';
-const AGENT = 'capitol-api (open source disclosure viewer)';
+const AGENT = 'traded-on-the-hill (open source disclosure viewer)';
 const TYPES = { 'Purchase': ['P', 'buy'], 'Sale (Full)': ['S', 'sell'], 'Sale (Partial)': ['S (partial)', 'sell'], 'Exchange': ['E', 'exchange'] };
 const ASSET_CODES = { 'Stock': 'ST', 'Stock Option': 'OP', 'Municipal Security': 'GS', 'Corporate Bond': 'CS', 'Non-Public Stock': 'PS' };
 const OWNERS = { Self: 'Self', Spouse: 'SP', Joint: 'JT', Child: 'DC' };

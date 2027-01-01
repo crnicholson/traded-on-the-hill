@@ -1,4 +1,4 @@
-# Capitol API
+# Traded on the Hill
 
 [Try it out!](https://tradedonthehill.crnicholson.com)
 
@@ -10,7 +10,7 @@ Queries, downloads, and status totals exclude trades dated after the current day
 
 ![The Charts page on Traded on the Hill](demo.png)
 
-(*This image is from the [sister project](https://github.com/crnicholson/capitol-api-frontend) that displays the data from this API.*)
+(*This image is from the [sister project](https://github.com/crnicholson/traded-on-the-hill-frontend) that displays the data from this API.*)
 
 ---
 
@@ -33,8 +33,8 @@ Senate reports come with [legal limits on their use](https://efdsearch.senate.go
 ### Run Locally (Recommended)
 
 ```bash
-git clone https://github.com/crnicholson/capitol-api.git
-cd capitol-api
+git clone https://github.com/crnicholson/traded-on-the-hill.git
+cd traded-on-the-hill
 npm install
 npm start
 ```

@@ -157,7 +157,7 @@ app.use((req, res) => {
 // ─── Start ───────────────────────────────────────────────────────────────────
 
 app.listen(PORT, () => {
-  console.log(`Capitol API listening on http://localhost:${PORT}`);
+  console.log(`Traded on the Hill listening on http://localhost:${PORT}`);
   const { yearsStart, yearsEnd } = dataService.getStatus().config;
   console.log(`Years: ${yearsStart}–${yearsEnd}`);
   dataService.initialize();
