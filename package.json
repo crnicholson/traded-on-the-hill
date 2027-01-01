@@ -1,6 +1,7 @@
 {
   "name": "traded-on-the-hill",
   "version": "1.0.0",
+  "license": "MIT",
   "description": "US Congressional Financial Disclosure API",
   "main": "server.js",
   "scripts": {

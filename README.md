@@ -378,3 +378,7 @@ node --test tests/*
 - **Legislators (historical):** `https://unitedstates.github.io/congress-legislators/legislators-historical.json`
 - **Committee membership:** `https://unitedstates.github.io/congress-legislators/committee-membership-current.json`
 - **Stock prices and industries:** Yahoo Finance
+
+## License
+
+The code is [MIT licensed](LICENSE). The license does not cover the disclosure data, company logos or other third-party material. Federal law restricts some uses of these disclosure reports, including most commercial ones: see [5 U.S.C. § 13107(c)](https://www.law.cornell.edu/uscode/text/5/13107).
