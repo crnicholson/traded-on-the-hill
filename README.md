@@ -6,6 +6,9 @@ The first free, open source, and self-hostable API to explore Congressional trad
 
 Parses and serves US House of Representatives financial disclosure data (Periodic Transaction Reports, 2018–2026).
 
+Queries, downloads, and status totals exclude trades dated after the current day
+in America/New_York. Original cached filings remain unchanged.
+
 On first startup with an empty cache, the server immediately begins fetching and parsing all PTR filings for the configured year range. Trades are saved incrementally so the server is queryable as data streams in. A restart will resume from where it left off.
 
 ![image](demo.png)
@@ -128,12 +131,16 @@ curl -s http://localhost:3000/api/status | python3 -m json.tool
 
 ---
 
+Both refresh routes require `REFRESH_TOKEN` to be set on the server and sent as a
+bearer token; without it they return 403. Responses are compressed, and
+`compact=1` on `/api/trades` returns only each member's latest term.
+
 ### `POST /api/refresh`
 
 Incrementally fetch new PTR filings. Already-cached filings are skipped — only filings not yet in the cache are downloaded and parsed. Runs in the background.
 
 ```bash
-curl -s -X POST http://localhost:3000/api/refresh | python3 -m json.tool
+curl -s -X POST -H "Authorization: Bearer $REFRESH_TOKEN" http://localhost:3000/api/refresh | python3 -m json.tool
 ```
 
 ---
@@ -143,7 +150,7 @@ curl -s -X POST http://localhost:3000/api/refresh | python3 -m json.tool
 Wipe the entire cache and re-fetch all PTR filings from scratch. Use this to rebuild after a corrupt cache or to pick up corrected historical data. Runs in the background.
 
 ```bash
-curl -s -X POST http://localhost:3000/api/refresh/full | python3 -m json.tool
+curl -s -X POST -H "Authorization: Bearer $REFRESH_TOKEN" http://localhost:3000/api/refresh/full | python3 -m json.tool
 ```
 
 ---
@@ -238,10 +245,10 @@ curl -s "http://localhost:3000/api/trades?assetType=CT" | python3 -m json.tool
 curl -s "http://localhost:3000/api/trades?assetType=EF&category=buy" | python3 -m json.tool
 
 # Incrementally fetch only new filings
-curl -s -X POST http://localhost:3000/api/refresh | python3 -m json.tool
+curl -s -X POST -H "Authorization: Bearer $REFRESH_TOKEN" http://localhost:3000/api/refresh | python3 -m json.tool
 
 # Full wipe and re-fetch everything
-curl -s -X POST http://localhost:3000/api/refresh/full | python3 -m json.tool
+curl -s -X POST -H "Authorization: Bearer $REFRESH_TOKEN" http://localhost:3000/api/refresh/full | python3 -m json.tool
 ```
 
 ---

@@ -49,7 +49,9 @@ function loadJson(file, fallback) {
 }
 
 function saveJson(file, data) {
-  fs.writeFileSync(file, JSON.stringify(data, null, 2), 'utf-8');
+  // Write then rename, so a restart mid-write can't leave a truncated file.
+  fs.writeFileSync(`${file}.tmp`, JSON.stringify(data), 'utf-8');
+  fs.renameSync(`${file}.tmp`, file);
 }
 
 // Parse "$1,001 - $15,000" or "Over $5,000,000" into { min, max }
@@ -563,7 +565,6 @@ async function fetchAndParseYear(year, legislators, processedIds) {
       const pdfBuffer = await downloadPdf(docId, year);
       if (!pdfBuffer) {
         console.log('PDF 404 (skip)');
-        processedIds.add(docId);
         continue;
       }
 
@@ -620,7 +621,7 @@ async function fetchAndParseYear(year, legislators, processedIds) {
     } catch (err) {
       console.log(`ERROR: ${err.message}`);
       if (process.env.DEBUG) console.error(err.stack);
-      processedIds.add(docId); // skip on repeated errors
+      // Not marked processed, so the next refresh retries it.
     }
 
     if (idx < ptrMembers.length - 1) await sleep(FETCH_DELAY_MS);
@@ -692,8 +693,8 @@ async function runFullFetch() {
     finalCache.metadata.lastUpdated = new Date().toISOString();
     saveJson(CACHE_FILE, finalCache);
 
-    // Clear the processed file — fresh next time
-    if (fs.existsSync(PROCESSED_FILE)) fs.unlinkSync(PROCESSED_FILE);
+    // Kept between runs so filings with no trades aren't downloaded again.
+    saveJson(PROCESSED_FILE, [...processedIds]);
 
     console.log(`\n${'─'.repeat(60)}`);
     console.log(`Fetch complete. ${finalCache.trades.length} total trades cached.`);
@@ -713,6 +714,15 @@ async function initialize() {
   ASSET_TYPES = loadAssetTypes();
   ensureCacheDir();
 
+  // Scheduled before the early returns below, so a stale or empty cache at
+  // startup doesn't leave the server without a timer.
+  if (CACHE_REFRESH_HOURS > 0) {
+    setInterval(() => {
+      console.log('Scheduled cache refresh starting...');
+      runFullFetch();
+    }, CACHE_REFRESH_HOURS * 3600000);
+  }
+
   const cache = loadJson(CACHE_FILE, null);
 
   if (!cache || !cache.trades || cache.trades.length === 0) {
@@ -731,13 +741,6 @@ async function initialize() {
   }
 
   console.log(`Cache loaded: ${cache.trades.length} trades.`);
-
-  if (CACHE_REFRESH_HOURS > 0) {
-    setInterval(() => {
-      console.log('Scheduled cache refresh starting...');
-      runFullFetch();
-    }, CACHE_REFRESH_HOURS * 3600000);
-  }
 }
 
 function startFetch() {
@@ -757,8 +760,40 @@ function startFullRefetch() {
   runFullRefetch();
 }
 
+function excludeFutureTrades(trades) {
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+  return trades.filter(trade => {
+    const date = trade.transaction?.tradeDate;
+    return !(typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) && date > today);
+  });
+}
+
+// Parsing the cache on every request blocks the server, so reuse it until the
+// file changes. Read-only: the fetcher keeps using loadJson.
+let readCache = { mtimeMs: 0, loadedAt: 0, data: null };
+function loadCacheForRead() {
+  // A refresh rewrites the file after every filing; re-read it once a minute at most.
+  if (readCache.data && Date.now() - readCache.loadedAt < 60000) return readCache.data;
+  try {
+    const { mtimeMs } = fs.statSync(CACHE_FILE);
+    if (mtimeMs !== readCache.mtimeMs) {
+      readCache = { mtimeMs, loadedAt: Date.now(), data: JSON.parse(fs.readFileSync(CACHE_FILE, 'utf-8')) };
+    }
+  } catch (err) {
+    if (err.code === 'ENOENT') readCache = { mtimeMs: 0, loadedAt: 0, data: null };
+    // Otherwise the file is mid-write; serve the last good copy.
+  }
+  return readCache.data;
+}
+
+// compact=1 drops all but each member's latest term, most of the payload.
+function compactTrade(trade) {
+  const terms = trade.person?.terms;
+  return terms?.length > 1 ? { ...trade, person: { ...trade.person, terms: terms.slice(-1) } } : trade;
+}
+
 function getStatus() {
-  const cache = loadJson(CACHE_FILE, null);
+  const cache = loadCacheForRead();
   return {
     fetchRunning: fetchStatus.running,
     fetchProgress: fetchStatus.progress,
@@ -767,7 +802,7 @@ function getStatus() {
     cacheStatus: cache?.metadata?.status || 'none',
     cacheLastUpdated: cache?.metadata?.lastUpdated || null,
     cacheYears: cache?.metadata?.years || [],
-    totalTrades: cache?.trades?.length || 0,
+    totalTrades: excludeFutureTrades(cache?.trades || []).length,
     config: {
       yearsStart: YEARS_START,
       yearsEnd: YEARS_END,
@@ -779,7 +814,11 @@ function getStatus() {
 // ─── Query / Filter ─────────────────────────────────────────────────────────
 
 function applyFilters(trades, query) {
-  let result = trades;
+  let result = excludeFutureTrades(trades);
+
+  if (query.docId) {
+    result = result.filter(t => t.filing?.docId === query.docId);
+  }
 
   if (query.state) {
     const s = query.state.toUpperCase();
@@ -855,8 +894,7 @@ function applySort(trades, query) {
 }
 
 function getTrades(query) {
-  const cache = loadJson(CACHE_FILE, { trades: [] });
-  let trades = cache.trades || [];
+  let trades = loadCacheForRead()?.trades || [];
 
   trades = applyFilters(trades, query);
   trades = applySort(trades, query);
@@ -866,9 +904,11 @@ function getTrades(query) {
     const n = parseInt(query.recent) || 20;
     trades = trades
       .slice()
-      .sort((a, b) => (b.transaction?.filingDate || '') > (a.transaction?.filingDate || '') ? 1 : -1)
+      .sort((a, b) => // newest first, keeping each filing's trades together
+        (b.transaction?.filingDate || '').localeCompare(a.transaction?.filingDate || '') ||
+        (b.filing?.docId || '').localeCompare(a.filing?.docId || ''))
       .slice(0, n);
-    return { total: n, trades };
+    return { total: trades.length, offset: 0, limit: n, returned: trades.length, trades: query.compact ? trades.map(compactTrade) : trades };
   }
 
   const total = trades.length;
@@ -881,7 +921,7 @@ function getTrades(query) {
     offset,
     limit: limit || null,
     returned: paginated.length,
-    trades: paginated,
+    trades: query.compact ? paginated.map(compactTrade) : paginated,
   };
 }
 

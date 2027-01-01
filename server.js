@@ -1,18 +1,43 @@
 'use strict';
 require('dotenv').config();
 
+const crypto = require('crypto');
+const zlib = require('zlib');
 const express = require('express');
+const compression = require('compression');
 const dataService = require('./dataService');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+app.use(compression());
 app.use(express.json());
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
+
+// Refreshing costs bandwidth (and a full refetch wipes the cache), so both
+// routes need REFRESH_TOKEN. With no token configured they are disabled.
+function requireRefreshToken(req, res, next) {
+  const token = process.env.REFRESH_TOKEN;
+  const sent = Buffer.from(req.get('authorization') || '');
+  const expected = Buffer.from(`Bearer ${token}`);
+  if (token && sent.length === expected.length && crypto.timingSafeEqual(sent, expected)) return next();
+  res.status(403).json({ error: 'Refresh requires a valid token.' });
+}
+
+// Data changes at most every half hour, so let browsers and the CDN reuse it.
+app.use((req, res, next) => {
+  if (req.method === 'GET') {
+    res.setHeader('Cache-Control', 'public, max-age=60');
+    res.setHeader('Vercel-CDN-Cache-Control', req.path === '/api/status'
+      ? 'max-age=60, stale-while-revalidate=600'
+      : 'max-age=300, stale-while-revalidate=3600');
+  }
   next();
 });
 
@@ -24,13 +49,13 @@ app.get('/api/status', (req, res) => {
 });
 
 // POST /api/refresh — incrementally fetch new PTR filings (skips already-cached)
-app.post('/api/refresh', (req, res) => {
+app.post('/api/refresh', requireRefreshToken, (req, res) => {
   dataService.startFetch();
   res.json({ message: 'Incremental refresh started. Only new PTR filings will be fetched.' });
 });
 
 // POST /api/refresh/full — wipe cache and re-fetch everything from scratch
-app.post('/api/refresh/full', (req, res) => {
+app.post('/api/refresh/full', requireRefreshToken, (req, res) => {
   dataService.startFullRefetch();
   res.json({ message: 'Full cache wipe and re-fetch started.' });
 });
@@ -63,7 +88,13 @@ app.post('/api/refresh/full', (req, res) => {
 app.get('/api/trades', (req, res) => {
   try {
     const result = dataService.getTrades(req.query);
-    res.json(result);
+    if (!req.query.gz) return res.json(result);
+    // The production proxy strips Content-Encoding, so gz=1 sends the gzip
+    // bytes as a file and the client unpacks them.
+    zlib.gzip(JSON.stringify(result), (err, body) => {
+      if (err) return res.status(500).json({ error: err.message });
+      res.type('application/gzip').send(body);
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -83,6 +114,7 @@ app.get('/api/trades/download', (req, res) => {
 
 // 404 handler
 app.use((req, res) => {
+  res.set({ 'Cache-Control': 'no-store', 'Vercel-CDN-Cache-Control': 'no-store' });
   res.status(404).json({ error: 'Not found. See /api/trades and /api/status.' });
 });
 
