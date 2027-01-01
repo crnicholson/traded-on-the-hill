@@ -109,6 +109,33 @@ app.get('/api/returns', async (req, res) => {
   res.json(result);
 });
 
+app.get('/api/leaderboards', (req, res) => {
+  const result = dataService.insights.leaderboards();
+  // Don't let the CDN hold on to a half-built answer.
+  if (result.moversPending) res.setHeader('Vercel-CDN-Cache-Control', 'no-store');
+  res.json(result);
+});
+
+app.get('/api/overlaps', async (req, res) => {
+  try {
+    const result = await dataService.insights.overlaps();
+    if (result.pending) res.setHeader('Vercel-CDN-Cache-Control', 'no-store');
+    res.json(result);
+  } catch (err) {
+    res.set({ 'Cache-Control': 'no-store', 'Vercel-CDN-Cache-Control': 'no-store' });
+    res.status(502).json({ error: 'Committee data is unavailable right now.' });
+  }
+});
+
+app.get('/api/card', (req, res) => {
+  const result = dataService.insights.card({ member: String(req.query.member || ''), ticker: String(req.query.ticker || '').toUpperCase() });
+  if (!result) return res.status(404).json({ error: 'No trades found.' });
+  res.json(result);
+});
+
+app.get('/api/search-index', (req, res) => res.json(dataService.insights.searchIndex()));
+app.get('/api/paper', (req, res) => res.json(dataService.getPaperFilings()));
+
 // GET /api/trades/download — download full dataset as JSON file
 app.get('/api/trades/download', (req, res) => {
   try {

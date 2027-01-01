@@ -4,17 +4,24 @@ require('dotenv').config();
 const axios = require('axios');
 const AdmZip = require('adm-zip');
 const xml2js = require('xml2js');
-const pdfParse = require('pdf-parse');
+const { parseReport } = require('./parser');
+const { createInsights } = require('./insights');
+const { fetchSenate } = require('./senate');
 // No yahoo-finance2 — use Yahoo Finance chart API directly via axios
 const fs = require('fs');
 const path = require('path');
 
 // ─── Config ────────────────────────────────────────────────────────────────
 
-const CACHE_DIR = path.join(__dirname, 'cache');
+const CACHE_DIR = process.env.CACHE_DIR || path.join(__dirname, 'cache');
+// Bump when parsing changes: older trades are then re-read from their PDFs.
+const PARSER_VERSION = 2;
+const FETCH_CONCURRENCY = parseInt(process.env.FETCH_CONCURRENCY || '6'); // filings at once
+const SAVE_EVERY = 25;
 const CACHE_FILE = path.join(CACHE_DIR, 'trades.json');
 const LEGISLATORS_FILE = path.join(CACHE_DIR, 'legislators.json');
-const PROCESSED_FILE = path.join(CACHE_DIR, 'processed.json'); // tracks which docIds are done
+const PROCESSED_FILE = path.join(CACHE_DIR, `processed-v${PARSER_VERSION}.json`); // tracks which docIds are done
+const PAPER_FILE = path.join(CACHE_DIR, 'paper.json'); // scanned filings with no text
 
 const YEARS_START = parseInt(process.env.YEARS_START || '2025');
 const YEARS_END = parseInt(process.env.YEARS_END || '2026');
@@ -195,7 +202,14 @@ function matchLegislator(legislators, firstName, lastName, stateDst) {
     if (score > bestScore) { bestScore = score; best = leg; }
   }
 
-  return bestScore >= 2 ? best : null;
+  if (bestScore >= 2) return best;
+
+  // Filers add titles, accents and married names ("Neal Dunn MD, FACS"), so fall
+  // back to a surname found anywhere in the name, within the same seat.
+  const plain = (s) => (s || '').toLowerCase().normalize('NFD').replace(/[^a-z ]/g, '');
+  const name = ` ${plain(`${firstName} ${lastName}`)} `;
+  const seated = legislators.filter((leg) => leg.terms?.some((t) => t.type === 'rep' && t.state === state && (t.district || 0) === (district || 0) && t.end >= '2020') && name.includes(` ${plain(leg.name.last)} `));
+  return seated.length === 1 ? seated[0] : null;
 }
 
 function extractLegislatorInfo(leg, stateDst) {
@@ -238,224 +252,44 @@ async function downloadPdf(docId, year) {
   }
 }
 
-function parseTransactionsFromText(rawText, filingInfo) {
-  // ── Real PTR PDF format (observed from actual downloads) ────────────────────
-  //
-  // BOTH old (2018-2021) and new (2022+) formats have CONCATENATED dates:
-  //   DATE1DATE2  e.g.  01/02/201901/02/2019  or  03/16/202603/16/2026
-  //
-  // Old format (all on one line):
-  //   DCAmazon.com, Inc. (AMZN) [ST]P01/02/201901/02/2019$1,001 - $15,000
-  //   ↑ owner code glued to asset name, [TYPE]TX_TYPE no spaces
-  //
-  // New format (multi-line asset name):
-  //   Amazon.com, Inc. - Common Stock     ← asset name line(s)
-  //   (AMZN) [ST]                         ← ticker + type (sometimes same line as name)
-  //   S (partial)03/16/202603/16/2026$1,001 - $15,000   ← data line
-  //
-  // Some PDFs encode the "FILING STATUS" / "SUB-HOLDING OF" labels with null bytes
-  // between each letter (e.g. "F\x00I\x00L\x00I\x00N\x00G\x00 \x00S\x00T\x00A\x00T\x00U\x00S\x00:")
-  // Stripping nulls first makes those lines readable and filterable.
-  //
-  // Strategy: work LINE BY LINE.
-  //   1. Strip null bytes so metadata labels are legible
-  //   2. Find "data lines" — lines containing TX_TYPE + DATE + DATE + $AMOUNT
-  //   3. Scan backwards from each data line to collect asset name / type / owner
-
-  const TX_RE = /^(.*?)(P|S\s*\(partial\)|HE|HS|HP|E|G|M|C|T|D|W|O|S)\s*(\d{1,2}\/\d{1,2}\/\d{4})(\d{1,2}\/\d{1,2}\/\d{4})\s*(\$[\d,]+(?:\s*-\s*\$[\d,]+)?|[Oo]ver\s*\$[\d,]+)(.*)$/;
-
-  // Metadata / noise lines that appear between transactions in PTR PDFs.
-  // After null-byte stripping, multi-byte labels collapse to e.g. "S O:" or "F S:" (single spaces).
-  // Match both the null-stripped form and the original spaced form.
-  const NOISE_RE = new RegExp(
-    '^(' +
-    'Filing\\s*ID' +
-    '|F\\s+S\\s*:' +                    // "F S:" = FILING STATUS (null-stripped)
-    '|FILINg\\s+STATUS' +
-    '|S\\s+O\\s*:' +                    // "S O:" = SUB-HOLDING OF (null-stripped)
-    '|SUbHoLDINg' +
-    '|Sub.?Holding' +
-    '|D\\s*:' +                         // "D:" = Description
-    '|Description\\s*:' +
-    '|L\\s*:' +                         // "L:" = Location (null-stripped)
-    '|LoCATIoN' +
-    '|Location\\s*:' +
-    '|IDOwnerAsset' +
-    '|gfedc' +
-    '|nmlkj' +
-    '|Gains\\s*>' +
-    '|AmountCap' +
-    '|DateNotif' +
-    '|Initial\\s+Public' +
-    '|Certification' +
-    '|Clerk\\s+of' +
-    '|Legislative\\s+Resource' +
-    '|Digitally\\s+Signed' +
-    '|Status:' +
-    '|State\\/District' +
-    ')',
-    'i'
-  );
-
-  // Section-end markers — stop collecting lines past these
-  const SECTION_END_RE = /aSSet\s+claSS|Asset\s+Class|initial\s+public\s+offer|certification\s+and\s+signature/i;
-
-  // Strip null bytes — some PDFs encode label text (FILING STATUS, etc.) with
-  // embedded nulls between every character. Stripping makes them match NOISE_RE.
-  const lines = rawText.replace(/\x00/g, '').split('\n');
-  const trades = [];
-  let counter = 0;
-
-  // Find the start of the transactions section
-  let txStartLine = 0;
-  for (let i = 0; i < lines.length; i++) {
-    if (/tranSactionS|^T\s+$|IDOwnerAsset/i.test(lines[i])) { txStartLine = i; break; }
-  }
-
-  // Find the end of the transactions section
-  let txEndLine = lines.length;
-  for (let i = txStartLine; i < lines.length; i++) {
-    if (SECTION_END_RE.test(lines[i])) { txEndLine = i; break; }
-  }
-
-  const txLines = lines.slice(txStartLine, txEndLine);
-
-  for (let i = 0; i < txLines.length; i++) {
-    const line = txLines[i].trim();
-    const m = TX_RE.exec(line);
-    if (!m) continue;
-
-    const [, prefix, rawTxType, rawTradeDate, rawNotifDate, rawAmount] = m;
-
-    // ── Extract [ASSET_TYPE] and asset text ──────────────────────────────────
-    // The asset type bracket [XX] is either on this line (in prefix) or on a prior line.
-
-    let assetType = null;
-    let assetTextParts = [];
-
-    // Helper: a line is a "stop" — don't include it in asset name and don't scan past it
-    const isStop = (l) => !l || NOISE_RE.test(l) || TX_RE.test(l) || /gfedc|nmlkj/.test(l) || /\$[\d,]/.test(l);
-
-    // Does this line's prefix contain [ASSET_TYPE]?
-    const bracketInPrefix = prefix.match(/^(.*)\[([A-Z]{2,4})\]\s*$/);
-    if (bracketInPrefix) {
-      assetType = bracketInPrefix[2];
-      if (bracketInPrefix[1].trim()) assetTextParts.push(bracketInPrefix[1].trim());
-    } else {
-      // Look backward for a line containing [ASSET_TYPE], skipping noise lines
-      for (let j = i - 1; j >= Math.max(0, i - 10); j--) {
-        const prev = txLines[j].trim();
-        // If we hit a hard stop (prior tx data line, dollar amount, etc.) give up
-        if (TX_RE.test(prev) || /\$[\d,]/.test(prev) || /gfedc/.test(prev)) break;
-        // Skip noise lines (don't include, but keep scanning)
-        if (!prev || NOISE_RE.test(prev)) continue;
-
-        const bracketAtEnd = prev.match(/^(.*)\[([A-Z]{2,4})\]\s*$/);
-        const bracketAlone = prev.match(/^\[([A-Z]{2,4})\]$/);
-        const bracketInLine = prev.match(/\[([A-Z]{2,4})\]/);
-
-        if (bracketAtEnd) {
-          assetType = bracketAtEnd[2];
-          if (bracketAtEnd[1].trim()) assetTextParts.unshift(bracketAtEnd[1].trim());
-          for (let k = j - 1; k >= Math.max(0, j - 5); k--) {
-            const above = txLines[k].trim();
-            if (isStop(above)) break;
-            assetTextParts.unshift(above);
-          }
-          break;
-        } else if (bracketAlone) {
-          assetType = bracketAlone[1];
-          for (let k = j - 1; k >= Math.max(0, j - 5); k--) {
-            const above = txLines[k].trim();
-            if (isStop(above)) break;
-            assetTextParts.unshift(above);
-          }
-          break;
-        } else if (bracketInLine) {
-          assetType = bracketInLine[1];
-          const beforeBracket = prev.replace(/\[([A-Z]{2,4})\].*$/, '').trim();
-          if (beforeBracket) assetTextParts.unshift(beforeBracket);
-          for (let k = j - 1; k >= Math.max(0, j - 5); k--) {
-            const above = txLines[k].trim();
-            if (isStop(above)) break;
-            assetTextParts.unshift(above);
-          }
-          break;
-        }
-      }
-    }
-
-    if (!assetType) continue; // no asset type found — not a transaction line
-
-    // ── Clean up the asset text ──────────────────────────────────────────────
-    const assetRaw = assetTextParts.join(' ').trim();
-
-    // Extract ticker: "(AMZN)" or "(BRK.B)" at the end of asset text
-    const tickerM = assetRaw.match(/\(([A-Za-z][A-Za-z0-9.\-]{0,6})\)\s*$/);
-    const ticker = tickerM ? tickerM[1].toUpperCase() : null;
-    const nameAndOwner = tickerM
-      ? assetRaw.slice(0, assetRaw.lastIndexOf(tickerM[0])).trim()
-      : assetRaw;
-
-    // Extract owner code: in old format it's prepended with NO space (e.g. "DCAmazon.com")
-    // Owner codes are exactly 2 uppercase letters (DC, SP, JT, DE, OT)
-    // They appear immediately before the asset name with no separator.
-    // Heuristic: if text starts with 2 uppercase chars followed by a capital letter of the name,
-    //   extract the 2 uppercase chars as owner. Otherwise owner is unknown.
-    let owner = null;
-    let assetName = nameAndOwner;
-
-    const ownerGlued = nameAndOwner.match(/^([A-Z]{2})([A-Z][a-z].+)$/);    // e.g. DCAmazon.com
-    const ownerSpaced = nameAndOwner.match(/^([A-Z]{2,4})\s+(\S.+)$/);       // e.g. DC Amazon.com
-    if (ownerGlued) {
-      owner = ownerGlued[1];
-      assetName = ownerGlued[2];
-    } else if (ownerSpaced && /^(DC|SP|JT|DE|OT)$/.test(ownerSpaced[1])) {
-      owner = ownerSpaced[1];
-      assetName = ownerSpaced[2];
-    }
-
-    // ── Build trade object ───────────────────────────────────────────────────
-    const txType = rawTxType.trim().replace(/\s+/g, ' ');
-    const typeInfo = TX_TYPES[txType] || TX_TYPES['O'] || { description: txType, category: 'other' };
-    const amountRange = parseAmountRange(rawAmount);
-
-    // Capital gains: look at what follows on this line or the next
-    const after = m[6] || ''; // captured suffix of the data line
-    const nextLine = txLines[i + 1] ? txLines[i + 1].trim() : '';
-    const capGains = /nmlkji?\s*Yes/i.test(after + nextLine) ? true
-      : /gfedc|nmlkji?\s*No/i.test(after + nextLine) ? false
-      : null;
-
-    counter++;
-    const trade = {
-      id: `${filingInfo.docId}-${counter}`,
-      owner: owner || 'DC', // default to member (DC) if not detected
-      asset: { name: assetName, ticker, type: assetType, typeDescription: ASSET_TYPES[assetType] || null },
+async function parseFiling(pdfBuffer, filingInfo) {
+  const { hasText, rows } = await parseReport(pdfBuffer);
+  const trades = rows.filter(r => r.assetType).map((row, i) => {
+    const typeInfo = TX_TYPES[row.type] || { description: row.type, category: 'other' };
+    const { min, max } = parseAmountRange(row.amount);
+    return {
+      id: `${filingInfo.docId}-${i + 1}`,
+      v: PARSER_VERSION,
+      owner: row.owner,
+      asset: { name: row.name, ticker: row.ticker, type: row.assetType, typeDescription: ASSET_TYPES[row.assetType] || null },
       transaction: {
-        type: txType,
+        type: row.type,
         description: typeInfo.description,
         category: typeInfo.category,
-        tradeDate: normalizeDate(rawTradeDate),
-        notificationDate: normalizeDate(rawNotifDate),
+        tradeDate: normalizeDate(row.tradeDate),
+        notificationDate: normalizeDate(row.notificationDate),
         filingDate: normalizeDate(filingInfo.filingDate),
-        amount: rawAmount.trim(),
-        amountMin: amountRange.min,
-        amountMax: amountRange.max,
-        capitalGains: capGains,
+        amount: row.amount,
+        amountMin: min,
+        amountMax: max,
+        capitalGains: null,
         price: null,
+        note: row.note,
+        amended: row.amended,
       },
-      filing: {
-        docId: filingInfo.docId,
-        year: filingInfo.year,
-        pdfUrl: `${BASE_URL}/ptr-pdfs/${filingInfo.year}/${filingInfo.docId}.pdf`,
-      },
+      filing: { docId: filingInfo.docId, year: filingInfo.year, pdfUrl: `${BASE_URL}/ptr-pdfs/${filingInfo.year}/${filingInfo.docId}.pdf` },
       person: filingInfo.legislatorInfo || null,
     };
-    trades.push(trade);
-  }
+  });
+  return { hasText, trades };
+}
 
-  return trades;
+// An amended row replaces the same trade in an earlier filing.
+function dropAmended(trades) {
+  const key = t => [t.person?.bioguideId || t.person?.name, t.asset.name, t.transaction.tradeDate, t.transaction.type].join('|');
+  const latest = new Map();
+  for (const t of trades) if (t.transaction.amended && (!latest.has(key(t)) || t.filing.docId > latest.get(key(t)))) latest.set(key(t), t.filing.docId);
+  return latest.size ? trades.filter(t => !(t.filing.docId < latest.get(key(t)))) : trades;
 }
 
 // ─── Yahoo Finance (direct chart API) ──────────────────────────────────────
@@ -568,29 +402,31 @@ async function fetchAndParseYear(year, legislators, processedIds) {
   let yearTradeCount = 0;
   let yearProcessed = 0;
 
-  for (let idx = 0; idx < ptrMembers.length; idx++) {
-    const m = ptrMembers[idx];
+  const queue = ptrMembers.filter(m => !processedIds.has(String(m.DocID).trim()));
+  const store = loadJson(CACHE_FILE, { metadata: {}, trades: [] });
+  let unsaved = [];
+
+  // The cache is large, so it's written once per batch, not once per filing.
+  function flush() {
+    const ids = new Set(unsaved.map(u => u.docId));
+    // Replaces any rows an older parser saved for these filings.
+    store.trades = store.trades.filter(t => !ids.has(t.filing?.docId)).concat(unsaved.flatMap(u => u.trades));
+    store.metadata.status = 'in_progress';
+    store.metadata.lastUpdated = new Date().toISOString();
+    saveJson(CACHE_FILE, store);
+    saveJson(PROCESSED_FILE, [...processedIds]);
+    unsaved = [];
+  }
+
+  async function processFiling(m) {
     const docId = String(m.DocID).trim();
-
-    if (processedIds.has(docId)) continue;
-
-    yearProcessed++;
-    const personLabel = `${m.First} ${m.Last} (${m.StateDst || '?'})`;
-    fetchStatus.progress = `${year}: ${yearProcessed}/${ptrMembers.length - skipCount} — ${personLabel}`;
-    process.stdout.write(`[${year}] [${idx + 1}/${ptrMembers.length}] DocID ${docId} — ${personLabel} ... `);
-
+    const label = `${m.First} ${m.Last} (${m.StateDst || '?'})`;
     try {
       const pdfBuffer = await downloadPdf(docId, year);
-      if (!pdfBuffer) {
-        console.log('PDF 404 (skip)');
-        continue;
-      }
+      if (!pdfBuffer) return console.log(`[${year}] ${docId} — ${label}: PDF 404 (skip)`);
 
-      const pdfData = await pdfParse(pdfBuffer);
       const legislator = matchLegislator(legislators, m.First, m.Last, m.StateDst);
-      const legislatorInfo = extractLegislatorInfo(legislator, m.StateDst);
-
-      const person = legislatorInfo || {
+      const person = extractLegislatorInfo(legislator, m.StateDst) || {
         bioguideId: null,
         name: `${m.Prefix || ''} ${m.First} ${m.Last}`.trim(),
         firstName: m.First,
@@ -605,45 +441,33 @@ async function fetchAndParseYear(year, legislators, processedIds) {
       };
 
       const filingInfo = { docId, year, filingDate: m.FilingDate, legislatorInfo: person };
-      const fileTrades = parseTransactionsFromText(pdfData.text, filingInfo);
-
-      console.log(`${fileTrades.length} trade(s) parsed` + (legislator ? ` | party: ${person.party}` : ' | legislator: not matched'));
-
-      if (fileTrades.length === 0) {
-        // Dump first 15 lines of PDF text for debugging
-        const debugLines = pdfData.text.split('\n').filter(l => l.trim()).slice(0, 15);
-        console.log(`  [debug] PDF text preview (first 15 non-empty lines):`);
-        debugLines.forEach((l, i) => console.log(`    ${i + 1}: ${l}`));
-      } else {
-        fileTrades.forEach(t => {
-          const priceNote = t.asset.ticker ? ` [${t.asset.ticker}]` : '';
-          console.log(`  → ${t.transaction.type} ${t.asset.name}${priceNote} | ${t.transaction.tradeDate} | ${t.transaction.amount}`);
-        });
-      }
-
-      trades.push(...fileTrades);
-      yearTradeCount += fileTrades.length;
-      processedIds.add(docId);
-
-      // Enrich prices immediately for this filing's stock trades
+      const { hasText, trades: fileTrades } = await parseFiling(pdfBuffer, filingInfo);
+      if (!hasText) recordPaper(filingInfo, person);
       await enrichPrices(fileTrades);
 
-      // Save incrementally
-      const existingCache = loadJson(CACHE_FILE, { metadata: {}, trades: [] });
-      existingCache.trades.push(...fileTrades);
-      existingCache.metadata.status = 'in_progress';
-      existingCache.metadata.lastUpdated = new Date().toISOString();
-      saveJson(CACHE_FILE, existingCache);
-      saveJson(PROCESSED_FILE, [...processedIds]);
-
+      unsaved.push({ docId, trades: fileTrades });
+      processedIds.add(docId);
+      trades.push(...fileTrades);
+      yearTradeCount += fileTrades.length;
+      yearProcessed++;
+      fetchStatus.progress = `${year}: ${yearProcessed}/${queue.length} — ${label}`;
+      console.log(`[${year}] [${yearProcessed}/${queue.length}] ${docId} — ${label}: ${fileTrades.length} trade(s) parsed`);
+      if (unsaved.length >= SAVE_EVERY) flush();
     } catch (err) {
-      console.log(`ERROR: ${err.message}`);
+      console.log(`[${year}] ${docId} — ${label}: ERROR: ${err.message}`);
       if (process.env.DEBUG) console.error(err.stack);
       // Not marked processed, so the next refresh retries it.
     }
-
-    if (idx < ptrMembers.length - 1) await sleep(FETCH_DELAY_MS);
   }
+
+  let next = 0;
+  await Promise.all(Array.from({ length: FETCH_CONCURRENCY }, async () => {
+    while (next < queue.length) {
+      await processFiling(queue[next++]);
+      await sleep(FETCH_DELAY_MS);
+    }
+  }));
+  if (unsaved.length) flush();
 
   console.log(`\n[${year}] Complete: ${yearTradeCount} total trades from ${yearProcessed} filings\n`);
   return trades;
@@ -667,6 +491,11 @@ async function runFullFetch() {
     const years = [];
     for (let y = YEARS_START; y <= YEARS_END; y++) years.push(y);
 
+    // Prices already looked up are reused when a filing is re-read.
+    for (const t of loadJson(CACHE_FILE, { trades: [] }).trades) {
+      if (t.asset?.ticker && t.transaction?.price != null) priceCache[`${t.asset.ticker}:${t.transaction.tradeDate}`] = t.transaction.price;
+    }
+
     // Load any existing processed set so we can resume an in-progress fetch
     const processedArray = loadJson(PROCESSED_FILE, []);
     const processedIds = new Set(processedArray);
@@ -678,7 +507,7 @@ async function runFullFetch() {
     const existingCache = loadJson(CACHE_FILE, { metadata: {}, trades: [] });
     let seededFromCache = 0;
     for (const trade of existingCache.trades || []) {
-      if (trade.filing?.docId && !processedIds.has(trade.filing.docId)) {
+      if (trade.v === PARSER_VERSION && trade.filing?.docId && !processedIds.has(trade.filing.docId)) {
         processedIds.add(trade.filing.docId);
         seededFromCache++;
       }
@@ -705,6 +534,12 @@ async function runFullFetch() {
       await fetchAndParseYear(year, legislators, processedIds);
     }
 
+    try {
+      await runSenateFetch(legislators);
+    } catch (err) {
+      console.warn('Senate fetch failed:', err.message);
+    }
+
     // Final save with complete status
     const finalCache = loadJson(CACHE_FILE, { metadata: {}, trades: [] });
     finalCache.metadata.status = 'complete';
@@ -718,6 +553,7 @@ async function runFullFetch() {
     console.log(`Fetch complete. ${finalCache.trades.length} total trades cached.`);
     console.log('─'.repeat(60));
     fetchStatus.progress = `Complete — ${finalCache.trades.length} trades cached.`;
+    insights.fillSectors().catch(err => console.warn('Sector lookup failed:', err.message));
   } catch (err) {
     fetchStatus.error = err.message;
     console.error('Fetch failed:', err);
@@ -726,11 +562,50 @@ async function runFullFetch() {
   }
 }
 
+function recordPaper(filing, person) {
+  const list = loadJson(PAPER_FILE, []).filter(p => p.docId !== filing.docId);
+  list.push({ docId: filing.docId, name: person.name, state: person.state, filingDate: normalizeDate(filing.filingDate), pdfUrl: `${BASE_URL}/ptr-pdfs/${filing.year}/${filing.docId}.pdf` });
+  saveJson(PAPER_FILE, list);
+}
+
+function getPaperFilings() {
+  return loadJson(PAPER_FILE, []).sort((a, b) => (b.filingDate || '').localeCompare(a.filingDate || ''));
+}
+
+// ─── Senate ─────────────────────────────────────────────────────────────────
+
+const SENATE_FILE = path.join(CACHE_DIR, 'senate.json');
+
+async function runSenateFetch(legislators) {
+  const data = loadJson(SENATE_FILE, { trades: [], done: [] });
+  const done = new Set(data.done);
+  await fetchSenate({
+    sinceYear: YEARS_START,
+    legislators,
+    done,
+    delayMs: FETCH_DELAY_MS,
+    progress: (text) => { fetchStatus.progress = text; },
+    save(trades, paper) {
+      if (paper) {
+        const list = loadJson(PAPER_FILE, []).filter(p => p.docId !== paper.docId);
+        saveJson(PAPER_FILE, [...list, paper]);
+        done.add(paper.docId);
+      } else if (trades.length) {
+        data.trades.push(...trades);
+        done.add(trades[0].filing.docId);
+      }
+      data.done = [...done];
+      saveJson(SENATE_FILE, data);
+    },
+  });
+}
+
 // ─── Public API ─────────────────────────────────────────────────────────────
 
 async function initialize() {
   ASSET_TYPES = loadAssetTypes();
   ensureCacheDir();
+  insights.fillSectors().catch(() => {});
 
   // Scheduled before the early returns below, so a stale or empty cache at
   // startup doesn't leave the server without a timer.
@@ -788,20 +663,22 @@ function excludeFutureTrades(trades) {
 
 // Parsing the cache on every request blocks the server, so reuse it until the
 // file changes. Read-only: the fetcher keeps using loadJson.
-let readCache = { mtimeMs: 0, loadedAt: 0, data: null };
+let readCache = { stamp: '', loadedAt: 0, data: null };
 function loadCacheForRead() {
-  // A refresh rewrites the file after every filing; re-read it once a minute at most.
+  // A refresh rewrites the files after every filing; re-read once a minute at most.
   if (readCache.data && Date.now() - readCache.loadedAt < 60000) return readCache.data;
   try {
-    const { mtimeMs } = fs.statSync(CACHE_FILE);
-    if (mtimeMs !== readCache.mtimeMs) {
-      const data = JSON.parse(fs.readFileSync(CACHE_FILE, 'utf-8'));
-      data.trades = (data.trades || []).map(completeAmount);
-      readCache = { mtimeMs, loadedAt: Date.now(), data };
+    const stamp = [CACHE_FILE, SENATE_FILE].map(f => (fs.existsSync(f) ? fs.statSync(f).mtimeMs : 0)).join();
+    if (stamp !== readCache.stamp) {
+      if (!fs.existsSync(CACHE_FILE) && !fs.existsSync(SENATE_FILE)) return (readCache = { stamp, loadedAt: 0, data: null }).data;
+      const read = f => (fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf-8')) : { trades: [] });
+      const house = read(CACHE_FILE);
+      const senate = read(SENATE_FILE);
+      const trades = dropAmended((house.trades || []).concat(senate.trades || [])).map(completeAmount);
+      readCache = { stamp, loadedAt: Date.now(), data: { metadata: house.metadata, trades } };
     }
-  } catch (err) {
-    if (err.code === 'ENOENT') readCache = { mtimeMs: 0, loadedAt: 0, data: null };
-    // Otherwise the file is mid-write; serve the last good copy.
+  } catch {
+    // A file is mid-write; serve the last good copy.
   }
   return readCache.data;
 }
@@ -842,6 +719,10 @@ function applyFilters(trades, query) {
 
   if (query.bioguideId) {
     result = result.filter(t => t.person?.bioguideId === query.bioguideId);
+  }
+
+  if (query.chamber) {
+    result = result.filter(t => (t.chamber || 'house') === query.chamber.toLowerCase());
   }
 
   if (query.state) {
@@ -989,4 +870,6 @@ async function getReturn(ticker, date) {
   return { change: end.close / start.close - 1, asOf: end.date };
 }
 
-module.exports = { getReturn, initialize, startFetch, startFullRefetch, getStatus, getTrades };
+const insights = createInsights({ cacheDir: CACHE_DIR, getTrades: () => excludeFutureTrades(loadCacheForRead()?.trades || []), getReturn });
+
+module.exports = { matchLegislator, extractLegislatorInfo, insights, getPaperFilings, parseFiling, dropAmended, getReturn, initialize, startFetch, startFullRefetch, getStatus, getTrades };

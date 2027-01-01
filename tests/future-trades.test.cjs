@@ -22,6 +22,8 @@ test('future dates are excluded before API pagination, recent queries and status
       if (name === 'dotenv') return { config() {} };
       if (name === 'fs') return { existsSync: (file) => file === cachePath, statSync: () => ({ mtimeMs: 1 }), readFileSync: () => JSON.stringify({ trades: records }) };
       if (name === 'path') return path;
+      if (name === './parser' || name === './senate') return {};
+      if (name === './insights') return { createInsights: () => ({ fillSectors: async () => {} }) };
       if (['axios', 'adm-zip', 'xml2js', 'pdf-parse'].includes(name)) return {};
       throw new Error(`Unexpected dependency: ${name}`);
     },
