@@ -20,7 +20,7 @@ app.use((req, res, next) => {
   next();
 });
 
-// Refreshing costs bandwidth (and a full refetch wipes the cache), so both
+// Refreshing costs bandwidth (a full refetch downloads every filing), so both
 // routes need REFRESH_TOKEN. With no token configured they are disabled.
 function requireRefreshToken(req, res, next) {
   const token = process.env.REFRESH_TOKEN;
@@ -54,10 +54,10 @@ app.post('/api/refresh', requireRefreshToken, (req, res) => {
   res.json({ message: 'Incremental refresh started. Only new PTR filings will be fetched.' });
 });
 
-// POST /api/refresh/full — wipe cache and re-fetch everything from scratch
+// POST /api/refresh/full — re-read every filing in the configured years
 app.post('/api/refresh/full', requireRefreshToken, (req, res) => {
   dataService.startFullRefetch();
-  res.json({ message: 'Full cache wipe and re-fetch started.' });
+  res.json({ message: 'Full re-fetch started.' });
 });
 
 /*
@@ -158,6 +158,7 @@ app.use((req, res) => {
 
 app.listen(PORT, () => {
   console.log(`Capitol API listening on http://localhost:${PORT}`);
-  console.log(`Years: ${process.env.YEARS_START || 2025}–${process.env.YEARS_END || 2026}`);
+  const { yearsStart, yearsEnd } = dataService.getStatus().config;
+  console.log(`Years: ${yearsStart}–${yearsEnd}`);
   dataService.initialize();
 });

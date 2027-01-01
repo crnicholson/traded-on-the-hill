@@ -24,7 +24,8 @@ const PROCESSED_FILE = path.join(CACHE_DIR, `processed-v${PARSER_VERSION}.json`)
 const PAPER_FILE = path.join(CACHE_DIR, 'paper.json'); // scanned filings with no text
 
 const YEARS_START = parseInt(process.env.YEARS_START || '2025');
-const YEARS_END = parseInt(process.env.YEARS_END || '2026');
+// Unset = the current year, worked out on each use so a long-running server rolls over.
+const yearsEnd = () => parseInt(process.env.YEARS_END || new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', year: 'numeric' }).format(new Date()));
 const CACHE_REFRESH_HOURS = parseFloat(process.env.CACHE_REFRESH_HOURS || '0');
 const FETCH_DELAY_MS = parseInt(process.env.FETCH_DELAY_MS || '500');
 const PRICE_CONCURRENCY = parseInt(process.env.PRICE_CONCURRENCY || '3');
@@ -473,7 +474,8 @@ async function fetchAndParseYear(year, legislators, processedIds) {
   return trades;
 }
 
-async function runFullFetch() {
+// refetch: read every filing in the year range again, not just new ones.
+async function runFullFetch({ refetch = false } = {}) {
   if (fetchStatus.running) return;
   fetchStatus.running = true;
   fetchStatus.error = null;
@@ -482,14 +484,14 @@ async function runFullFetch() {
   ASSET_TYPES = loadAssetTypes();
   console.log(`\n${'─'.repeat(60)}`);
   console.log(`Capitol API — Starting data fetch`);
-  console.log(`Years: ${YEARS_START}–${YEARS_END} | Delay: ${FETCH_DELAY_MS}ms between PDFs`);
+  console.log(`Years: ${YEARS_START}–${yearsEnd()} | Delay: ${FETCH_DELAY_MS}ms between PDFs`);
   console.log(`Asset types loaded: ${Object.keys(ASSET_TYPES).length} | Transaction types: ${Object.keys(TX_TYPES).length}`);
   console.log('─'.repeat(60));
 
   try {
     const legislators = await fetchLegislators();
     const years = [];
-    for (let y = YEARS_START; y <= YEARS_END; y++) years.push(y);
+    for (let y = YEARS_START; y <= yearsEnd(); y++) years.push(y);
 
     // Prices already looked up are reused when a filing is re-read.
     for (const t of loadJson(CACHE_FILE, { trades: [] }).trades) {
@@ -497,7 +499,7 @@ async function runFullFetch() {
     }
 
     // Load any existing processed set so we can resume an in-progress fetch
-    const processedArray = loadJson(PROCESSED_FILE, []);
+    const processedArray = refetch ? [] : loadJson(PROCESSED_FILE, []);
     const processedIds = new Set(processedArray);
 
     // Seed processedIds from docIds already represented in the cache — this
@@ -506,7 +508,7 @@ async function runFullFetch() {
     ensureCacheDir();
     const existingCache = loadJson(CACHE_FILE, { metadata: {}, trades: [] });
     let seededFromCache = 0;
-    for (const trade of existingCache.trades || []) {
+    for (const trade of refetch ? [] : existingCache.trades || []) {
       if (trade.v === PARSER_VERSION && trade.filing?.docId && !processedIds.has(trade.filing.docId)) {
         processedIds.add(trade.filing.docId);
         seededFromCache++;
@@ -521,7 +523,8 @@ async function runFullFetch() {
     const cacheData = {
       metadata: {
         ...existingCache.metadata,
-        years,
+        // Includes years cached earlier that are outside the configured range.
+        years: [...new Set([...(existingCache.metadata?.years || []), ...years])].sort(),
         status: 'in_progress',
         lastUpdated: new Date().toISOString(),
       },
@@ -640,17 +643,10 @@ function startFetch() {
   runFullFetch();
 }
 
-async function runFullRefetch() {
-  // Wipe cache and processed tracking, then run a clean fetch from scratch
-  ensureCacheDir();
-  if (fs.existsSync(CACHE_FILE)) fs.unlinkSync(CACHE_FILE);
-  if (fs.existsSync(PROCESSED_FILE)) fs.unlinkSync(PROCESSED_FILE);
-  priceCache = {};
-  await runFullFetch();
-}
-
+// Cached trades are only replaced as their filings are re-read, so other years,
+// and filings that fail to download, are kept.
 function startFullRefetch() {
-  runFullRefetch();
+  runFullFetch({ refetch: true });
 }
 
 function excludeFutureTrades(trades) {
@@ -702,7 +698,7 @@ function getStatus() {
     totalTrades: excludeFutureTrades(cache?.trades || []).length,
     config: {
       yearsStart: YEARS_START,
-      yearsEnd: YEARS_END,
+      yearsEnd: yearsEnd(),
       cacheRefreshHours: CACHE_REFRESH_HOURS,
     },
   };
